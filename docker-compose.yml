@@ -1,7 +1,8 @@
 # Tugas Akhir PID - IoT Sensor Monitoring (ruang server)
-# Tahap 1: walking skeleton
-#   generator -> MQTT (Mosquitto) -> bridge -> Kafka (sensor.raw) -> consumer -> PostgreSQL
-# Tahap berikutnya: MinIO, Spark, Airflow, Grafana, Prometheus ditambahkan di file ini.
+# Tahap 1: generator -> MQTT (Mosquitto) -> bridge -> Kafka (sensor.raw) -> consumer -> PostgreSQL
+# Tahap 2: Kafka -> raw-archiver -> MinIO (raw zone)
+#          Kafka -> Spark Structured Streaming (window 1 menit + alert) -> PostgreSQL
+# Tahap berikutnya: Airflow, Grafana, Prometheus ditambahkan di file ini.
 
 name: pid-iot
 
@@ -102,5 +103,60 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # ---------- Tahap 2 ----------
+  minio:
+    # Image resmi minio/minio sudah tidak dipublikasikan sejak Okt 2025;
+    # pakai build MinIO dari Chainguard (gratis, multi-arsitektur).
+    image: cgr.dev/chainguard/minio:latest
+    container_name: minio
+    user: root
+    command: ["server", "/data", "--console-address", ":9001"]
+    ports:
+      - "9000:9000"   # API S3
+      - "9001:9001"   # web console (lihat file di browser)
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - miniodata:/data
+    restart: unless-stopped
+
+  raw-archiver:
+    build: ./app
+    container_name: raw-archiver
+    command: python raw_archiver.py
+    env_file: .env
+    depends_on:
+      kafka:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    restart: unless-stopped
+
+  spark-streaming:
+    build: ./spark
+    container_name: spark-streaming
+    env_file: .env
+    command: >
+      /opt/spark/bin/spark-submit
+      --master local[2]
+      --driver-memory 1g
+      --conf spark.jars.ivy=/opt/ivy
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.8
+      /opt/jobs/stream_job.py
+    ports:
+      - "4040:4040"   # Spark UI (lihat progres streaming di browser)
+    volumes:
+      - ./spark/stream_job.py:/opt/jobs/stream_job.py:ro
+      - spark-checkpoint:/checkpoints
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  miniodata:
+  spark-checkpoint:

@@ -70,3 +70,5 @@ CREATE TABLE IF NOT EXISTS sensor_alerts (
     message     TEXT,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Satu alert per sensor per window per jenis (mencegah alert dobel saat batch diulang)
+CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_sensor_ts_type ON sensor_alerts (sensor_id, ts, alert_type);

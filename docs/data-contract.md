@@ -74,7 +74,7 @@ Kondisi ini ditangani sebagai **alert**, bukan data rusak.
 | Suhu terlalu rendah | < 18 °C | `LOW_TEMP` |
 | Kelembapan di luar normal | < 20 % atau > 80 % | `HUMIDITY` |
 | Baterai lemah | < 15 % | `LOW_BATTERY` |
-| Sensor tidak mengirim data | > 1 menit | `SENSOR_OFFLINE` |
+| Sensor tidak mengirim data | > 1 menit | `SENSOR_OFFLINE` (tahap 4, alert Grafana) |
 
 ## 6. Tabel PostgreSQL (data processed)
 
@@ -89,5 +89,14 @@ Lihat `sql/init.sql` untuk definisi lengkap.
 | `weather_hourly` | Batch ingestor (Airflow, per jam) | Cuaca luar ruangan |
 | `sensor_alerts` | Spark Streaming | Riwayat alert |
 
-Data mentah (sebelum validasi) disimpan di MinIO (`raw/sensors/...` dan `raw/weather/...`)
-pada tahap berikutnya.
+Alert `HIGH_TEMP`, `LOW_TEMP`, `HUMIDITY`, `LOW_BATTERY` dihitung Spark Streaming dari
+window 1 menit (`ts` alert = akhir window). Satu alert per sensor per window per jenis.
+
+## 7. Raw zone (MinIO)
+
+| Bucket | Path | Isi | Diisi oleh |
+|---|---|---|---|
+| `raw` | `sensors/date=YYYY-MM-DD/hour=HH/part-*.jsonl` | Semua pesan sensor apa adanya (termasuk yang rusak), 1 baris = 1 pesan | `raw_archiver.py`, setiap 60 detik |
+| `raw` | `weather/date=YYYY-MM-DD/...` | Respons mentah Open-Meteo | Batch ingestor (tahap 3) |
+
+Partisi per tanggal/jam memudahkan Spark batch membaca data satu hari saja.
