@@ -1,0 +1,93 @@
+# Kontrak Data — IoT Sensor Monitoring Ruang Server
+
+Dokumen ini adalah kesepakatan bersama kelompok. Semua komponen (generator, bridge,
+Spark, Airflow, dashboard) wajib mengikuti format di sini. Kalau mau mengubah,
+diskusikan dulu dengan kelompok.
+
+## 1. Sumber data
+
+| Sumber | Jenis | Frekuensi | Keterangan |
+|---|---|---|---|
+| Sensor IoT (simulator Python) | Streaming | Setiap 5 detik per sensor | 3 ruang × 4 rak = 12 sensor |
+| Open-Meteo API | Batch | Setiap 1 jam (Airflow) | Suhu & kelembapan luar ruangan, Malang |
+
+## 2. Format pesan sensor (JSON)
+
+```json
+{
+  "msg_id": "6f1c2a7e-3b0d-4c55-9a1e-0f3c2b9d8e11",
+  "sensor_id": "SRV1-R01",
+  "room": "SRV1",
+  "rack": "R01",
+  "ts": "2026-12-13T14:05:10.123456+00:00",
+  "temperature": 24.37,
+  "humidity": 48.12,
+  "battery": 92
+}
+```
+
+| Field | Tipe | Satuan / format | Keterangan |
+|---|---|---|---|
+| msg_id | string (UUID) | — | Unik per pesan, dipakai mendeteksi duplikat |
+| sensor_id | string | `ROOM-RACK` | Identitas sensor |
+| room | string | `SRV1`..`SRV3` | Ruang server |
+| rack | string | `R01`..`R04` | Rak di dalam ruangan |
+| ts | string | ISO 8601, UTC | Waktu pengukuran |
+| temperature | float | °C | Suhu udara di rak |
+| humidity | float | % | Kelembapan relatif |
+| battery | int | % | Baterai sensor |
+
+## 3. Jalur dan topic
+
+| Tahap | Nama |
+|---|---|
+| MQTT topic | `serverroom/sensors` |
+| Kafka topic data mentah | `sensor.raw` (3 partisi) |
+| Kafka consumer group (sementara) | `postgres-sink` |
+
+## 4. Aturan data quality
+
+| Kode alasan | Aturan | Tindakan |
+|---|---|---|
+| `invalid_json` | Pesan bukan JSON yang valid | Quarantine |
+| `missing_<field>` | Field wajib tidak ada | Quarantine |
+| `null_<field>` | Field wajib bernilai null | Quarantine |
+| `invalid_timestamp` | `ts` tidak bisa dibaca sebagai ISO 8601 | Quarantine |
+| `future_timestamp` | `ts` lebih dari 5 menit di masa depan | Quarantine |
+| `non_numeric_<field>` | temperature/humidity/battery bukan angka | Quarantine |
+| `out_of_range_temperature` | Suhu di luar −10..60 °C | Quarantine |
+| `out_of_range_humidity` | Kelembapan di luar 0..100 % | Quarantine |
+| `out_of_range_battery` | Baterai di luar 0..100 % | Quarantine |
+| `duplicate` | `msg_id` sudah pernah disimpan | Quarantine |
+
+Transformasi pada data valid: `sensor_id`, `room`, `rack` di-trim dan dijadikan huruf besar;
+angka dibulatkan 2 desimal; `ts` disimpan sebagai `TIMESTAMPTZ`.
+
+Catatan: suhu 28–60 °C tetap **valid** (datanya benar, hanya kondisinya berbahaya).
+Kondisi ini ditangani sebagai **alert**, bukan data rusak.
+
+## 5. Batas operasional (untuk alert)
+
+| Kondisi | Batas | Tipe alert |
+|---|---|---|
+| Suhu terlalu tinggi | > 27 °C | `HIGH_TEMP` |
+| Suhu terlalu rendah | < 18 °C | `LOW_TEMP` |
+| Kelembapan di luar normal | < 20 % atau > 80 % | `HUMIDITY` |
+| Baterai lemah | < 15 % | `LOW_BATTERY` |
+| Sensor tidak mengirim data | > 1 menit | `SENSOR_OFFLINE` |
+
+## 6. Tabel PostgreSQL (data processed)
+
+Lihat `sql/init.sql` untuk definisi lengkap.
+
+| Tabel | Diisi oleh | Isi |
+|---|---|---|
+| `sensor_readings` | Stream (consumer → Spark Streaming) | Data sensor yang lolos validasi |
+| `sensor_quarantine` | Stream | Data yang ditolak + alasannya |
+| `sensor_agg_1min` | Spark Streaming (window 1 menit) | Rata-rata/min/maks per sensor per menit |
+| `sensor_daily_summary` | Spark batch (Airflow, harian) | Ringkasan harian per sensor |
+| `weather_hourly` | Batch ingestor (Airflow, per jam) | Cuaca luar ruangan |
+| `sensor_alerts` | Spark Streaming | Riwayat alert |
+
+Data mentah (sebelum validasi) disimpan di MinIO (`raw/sensors/...` dan `raw/weather/...`)
+pada tahap berikutnya.
