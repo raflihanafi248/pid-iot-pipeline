@@ -72,3 +72,17 @@ CREATE TABLE IF NOT EXISTS sensor_alerts (
 );
 -- Satu alert per sensor per window per jenis (mencegah alert dobel saat batch diulang)
 CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_sensor_ts_type ON sensor_alerts (sensor_id, ts, alert_type);
+
+-- 7. Laporan kualitas data batch harian (diisi DAG sensor_daily_batch di Airflow)
+CREATE TABLE IF NOT EXISTS batch_quality_report (
+    run_date      DATE        NOT NULL,
+    dag_run_id    TEXT        NOT NULL,
+    total_raw     INTEGER     NOT NULL,   -- jumlah baris mentah (sebelum)
+    valid         INTEGER     NOT NULL,   -- jumlah baris bersih (sesudah)
+    invalid       INTEGER     NOT NULL,
+    duplicates    INTEGER     NOT NULL,
+    valid_ratio   NUMERIC(5,4),
+    reasons       JSONB,                  -- rincian alasan penolakan
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_date, dag_run_id)
+);

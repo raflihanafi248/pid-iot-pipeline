@@ -85,8 +85,9 @@ Lihat `sql/init.sql` untuk definisi lengkap.
 | `sensor_readings` | Stream (consumer → Spark Streaming) | Data sensor yang lolos validasi |
 | `sensor_quarantine` | Stream | Data yang ditolak + alasannya |
 | `sensor_agg_1min` | Spark Streaming (window 1 menit) | Rata-rata/min/maks per sensor per menit |
-| `sensor_daily_summary` | Spark batch (Airflow, harian) | Ringkasan harian per sensor |
-| `weather_hourly` | Batch ingestor (Airflow, per jam) | Cuaca luar ruangan |
+| `sensor_daily_summary` | DAG `sensor_daily_batch` (Airflow, harian) | Ringkasan harian per sensor |
+| `weather_hourly` | DAG `weather_hourly_ingest` (Airflow, per jam) | Cuaca luar ruangan |
+| `batch_quality_report` | DAG `sensor_daily_batch` (Airflow, harian) | Jumlah data sebelum/sesudah cleaning + alasan penolakan |
 | `sensor_alerts` | Spark Streaming | Riwayat alert |
 
 Alert `HIGH_TEMP`, `LOW_TEMP`, `HUMIDITY`, `LOW_BATTERY` dihitung Spark Streaming dari
@@ -97,6 +98,26 @@ window 1 menit (`ts` alert = akhir window). Satu alert per sensor per window per
 | Bucket | Path | Isi | Diisi oleh |
 |---|---|---|---|
 | `raw` | `sensors/date=YYYY-MM-DD/hour=HH/part-*.jsonl` | Semua pesan sensor apa adanya (termasuk yang rusak), 1 baris = 1 pesan | `raw_archiver.py`, setiap 60 detik |
-| `raw` | `weather/date=YYYY-MM-DD/...` | Respons mentah Open-Meteo | Batch ingestor (tahap 3) |
+| `raw` | `weather/date=YYYY-MM-DD/hour=HH/openmeteo-*.json` | Respons mentah Open-Meteo | DAG `weather_hourly_ingest` |
+| `processed` | `sensors_clean/date=YYYY-MM-DD/sensors_clean.csv` | Data sensor yang sudah divalidasi & bebas duplikat | DAG `sensor_daily_batch` |
 
 Partisi per tanggal/jam memudahkan Spark batch membaca data satu hari saja.
+
+## 8. Workflow Airflow (tahap 3)
+
+| DAG | Jadwal (UTC) | Task (berurutan) | Retry | Saat gagal |
+|---|---|---|---|---|
+| `weather_hourly_ingest` | `5 * * * *` (tiap jam) | `fetch_raw` → `load` | 3x, jeda 2 menit | `notify_failure` (log + Telegram jika diisi) |
+| `sensor_daily_batch` | `30 0 * * *` (07:30 WIB) | `resolve_date` → `check_raw` → `clean` → `aggregate` | 2x, jeda 1 menit | `notify_failure` |
+
+Quality gate: `sensor_daily_batch` gagal jika data valid < `DQ_MIN_VALID_RATIO` (default 80%).
+Run manual memproses **hari ini**; run terjadwal memproses **kemarin**.
+
+## 9. Penyajian data (tahap 4)
+
+| Konsumen | Akses | Autentikasi |
+|---|---|---|
+| Grafana dashboard | Query SQL langsung ke PostgreSQL (read) | Login admin Grafana (`.env`) |
+| FastAPI REST API | Endpoint JSON (lihat README) | Header `X-API-Key` (`.env`) |
+
+Waktu disimpan dalam UTC; Grafana menampilkannya sesuai zona waktu browser (WIB).

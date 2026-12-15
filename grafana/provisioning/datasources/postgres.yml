@@ -1,0 +1,20 @@
+# Datasource PostgreSQL dibuat otomatis saat Grafana menyala.
+# Kredensial dibaca dari environment (.env), tidak ditulis di file ini.
+apiVersion: 1
+
+datasources:
+  - name: PostgreSQL (processed)
+    uid: pid-postgres
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: postgres:5432
+    user: ${POSTGRES_USER}
+    isDefault: true
+    editable: false
+    jsonData:
+      database: ${POSTGRES_DB}
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+    secureJsonData:
+      password: ${POSTGRES_PASSWORD}

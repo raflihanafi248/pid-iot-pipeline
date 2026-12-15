@@ -9,12 +9,12 @@ mendeteksi kondisi berbahaya, dan menyimpan data historis untuk analisis.
 
 - [x] Tahap 1 — Walking skeleton: generator → MQTT → Kafka → validasi → PostgreSQL
 - [x] Tahap 2 — MinIO (raw zone) + Spark Structured Streaming (window 1 menit, alert)
-- [ ] Tahap 3 — Batch: Open-Meteo ingestor + Spark batch harian + Airflow
-- [ ] Tahap 4 — Grafana dashboard + FastAPI
+- [x] Tahap 3 — Batch: Open-Meteo per jam + ETL harian (raw → processed) + Airflow
+- [x] Tahap 4 — Grafana dashboard + FastAPI (REST API dengan API key)
 - [ ] Tahap 5 — Prometheus monitoring, alert Telegram, security
 - [ ] Tahap 6 — Pengujian
 
-## Arsitektur saat ini (Tahap 1–2)
+## Arsitektur saat ini (Tahap 1–4)
 
 ```
 generator.py ──MQTT──> Mosquitto ──> mqtt_to_kafka.py ──> Kafka [sensor.raw]
@@ -34,6 +34,21 @@ Tiga consumer membaca topic Kafka yang sama secara independen (consumer group be
 - **consumer**: menyimpan setiap pembacaan yang valid; data rusak ke quarantine.
 - **spark-streaming**: menghitung agregasi per menit dan membuat alert.
 
+Jalur batch (dijadwalkan Airflow):
+
+```
+Open-Meteo API ──(tiap jam)──> MinIO raw/weather ──> weather_hourly
+MinIO raw/sensors ──(harian)──> validasi + dedup ──> MinIO processed/sensors_clean
+                                                 └──> sensor_daily_summary + batch_quality_report
+```
+
+Penyajian data (serving):
+
+```
+PostgreSQL (processed) ──> Grafana dashboard  (http://localhost:3000)  -> pengelola ruang server
+                       └─> FastAPI REST API   (http://localhost:8000)  -> aplikasi/sistem lain
+```
+
 ## Struktur folder
 
 ```
@@ -47,6 +62,18 @@ Tiga consumer membaca topic Kafka yang sama secara independen (consumer group be
 │   ├── raw_archiver.py    # Kafka → MinIO (raw zone)
 │   ├── validation.py      # aturan data quality
 │   └── common.py
+├── airflow/
+│   ├── Dockerfile         # image Airflow 3 + library MinIO
+│   └── dags/
+│       ├── weather_hourly_ingest.py   # batch per jam: Open-Meteo
+│       ├── sensor_daily_batch.py      # ETL harian + quality gate
+│       └── pid_helpers.py             # koneksi MinIO/Postgres, notifikasi gagal
+├── api/
+│   ├── Dockerfile
+│   └── main.py            # REST API (FastAPI)
+├── grafana/
+│   ├── provisioning/      # datasource PostgreSQL + loader dashboard (otomatis)
+│   └── dashboards/pid-overview.json
 ├── spark/
 │   ├── Dockerfile         # image Spark 3.5.8 + konektor Kafka
 │   └── stream_job.py      # Spark Structured Streaming
@@ -58,7 +85,7 @@ Tiga consumer membaca topic Kafka yang sama secara independen (consumer group be
 ## Kebutuhan
 
 - Docker Desktop (Mac/Windows) atau Docker Engine + Compose v2 (Linux)
-- Alokasi RAM Docker minimal 4 GB (Spark dibatasi 1 GB, Kafka 512 MB)
+- Alokasi RAM Docker minimal 4 GB, disarankan 5 GB setelah Airflow aktif (Spark dibatasi 768 MB, Kafka 512 MB)
 
 ## Cara menjalankan
 
@@ -139,6 +166,71 @@ Catatan: window ditulis setelah "final", yaitu sekitar 1–2 menit setelah menit
 Jika Spark gagal start dengan error terkait `dropDuplicatesWithinWatermark`,
 tambahkan `SPARK_DEDUP=false` di `.env` lalu `docker compose up -d spark-streaming`.
 
+## Tahap 3: Airflow dan batch processing
+
+Buka **http://localhost:8080** (Airflow UI). Username `admin`; password dibuat otomatis, lihat dengan:
+
+```bash
+docker exec airflow cat /opt/airflow/simple_auth_manager_passwords.json.generated
+# atau cari di log:
+docker compose logs airflow | grep -i password
+```
+
+Di Airflow UI:
+1. Aktifkan (unpause) DAG `weather_hourly_ingest` dan `sensor_daily_batch`.
+2. Klik ▶ **Trigger** pada masing-masing untuk menjalankan sekarang.
+3. Buka run-nya untuk melihat status tiap task (hijau = sukses, merah = gagal, kuning = retry) dan log-nya.
+
+Cek hasilnya di `psql`:
+
+```sql
+SELECT * FROM weather_hourly ORDER BY ts DESC LIMIT 5;
+SELECT * FROM sensor_daily_summary ORDER BY day DESC, sensor_id;
+-- Kualitas data sebelum vs sesudah cleaning
+SELECT run_date, total_raw, valid, invalid, duplicates, valid_ratio, reasons
+FROM batch_quality_report ORDER BY created_at DESC LIMIT 5;
+```
+
+Data bersih hasil batch juga tersimpan di MinIO bucket `processed` → `sensors_clean/`.
+
+## Tahap 4: Dashboard dan REST API
+
+**Grafana** — http://localhost:3000, login dengan `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` dari `.env`.
+Dashboard **"Monitoring Ruang Server — IoT Data Pipeline"** langsung tampil sebagai halaman utama, berisi:
+
+| Panel | Sumber data | Asal |
+|---|---|---|
+| Suhu rata-rata, data valid, data ditolak, jumlah alert | `sensor_readings`, `sensor_quarantine`, `sensor_alerts` | Stream |
+| Suhu per sensor per menit | `sensor_agg_1min` | Spark Streaming (windowing) |
+| Pembacaan terakhir per rak (warna merah jika > 27 °C) | `sensor_readings` | Stream |
+| Kelembapan per ruang | `sensor_agg_1min` | Spark Streaming |
+| Suhu ruang vs suhu luar | `sensor_agg_1min` + `weather_hourly` | Stream + batch |
+| Alert terbaru | `sensor_alerts` | Spark Streaming |
+| Alasan data ditolak | `sensor_quarantine` | Data quality |
+| Ringkasan harian | `sensor_daily_summary` | Batch Airflow |
+| Kualitas data sebelum vs sesudah cleaning | `batch_quality_report` | Batch Airflow |
+
+**REST API** — dokumentasi interaktif di http://localhost:8000/docs.
+Klik **Authorize**, masukkan nilai `API_KEY` dari `.env`, lalu coba endpoint mana pun.
+
+| Endpoint | Isi |
+|---|---|
+| `GET /health` | Status API dan database (tanpa API key) |
+| `GET /sensors/latest` | Pembacaan terakhir tiap sensor |
+| `GET /sensors/{sensor_id}/readings?minutes=60` | Riwayat satu sensor |
+| `GET /aggregates/1min?sensor_id=SRV1-R01` | Hasil windowing Spark |
+| `GET /alerts?limit=20&alert_type=HIGH_TEMP` | Alert terbaru |
+| `GET /summary/daily?day=2026-12-15` | Ringkasan harian Airflow |
+| `GET /weather?hours=24` | Cuaca luar per jam |
+| `GET /quality` | Statistik kualitas data stream dan batch |
+
+Contoh dari terminal:
+
+```bash
+curl -H "X-API-Key: ganti_api_key_ini" http://localhost:8000/sensors/latest
+curl http://localhost:8000/sensors/latest        # tanpa key -> 401 (bukti kontrol akses)
+```
+
 ## Skenario kegagalan sederhana (bisa didemokan)
 
 ```bash
@@ -151,6 +243,10 @@ docker compose stop minio        # raw-archiver gagal upload, data ditahan di me
 docker compose start minio       # upload berikutnya berhasil, tidak ada data hilang
 
 docker compose restart spark-streaming   # Spark melanjutkan dari checkpoint, tidak mengulang dari awal
+
+docker compose stop minio        # lalu Trigger DAG sensor_daily_batch di Airflow:
+                                 # task check_raw gagal -> retry (kuning) -> gagal (merah) -> notifikasi
+docker compose start minio       # Trigger ulang -> semua task hijau
 ```
 
 Karena offset Kafka baru di-commit setelah data tersimpan (dan Spark memakai checkpoint), tidak ada data yang hilang.

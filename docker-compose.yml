@@ -2,7 +2,10 @@
 # Tahap 1: generator -> MQTT (Mosquitto) -> bridge -> Kafka (sensor.raw) -> consumer -> PostgreSQL
 # Tahap 2: Kafka -> raw-archiver -> MinIO (raw zone)
 #          Kafka -> Spark Structured Streaming (window 1 menit + alert) -> PostgreSQL
-# Tahap berikutnya: Airflow, Grafana, Prometheus ditambahkan di file ini.
+# Tahap 3: Airflow -> batch per jam (Open-Meteo -> MinIO raw -> weather_hourly)
+#                   -> batch harian (MinIO raw -> validasi -> MinIO processed -> sensor_daily_summary)
+# Tahap 4: Grafana (dashboard) + FastAPI (REST API) membaca PostgreSQL
+# Tahap berikutnya: Prometheus, alert Telegram, security.
 
 name: pid-iot
 
@@ -140,7 +143,7 @@ services:
     command: >
       /opt/spark/bin/spark-submit
       --master local[2]
-      --driver-memory 1g
+      --driver-memory 768m
       --conf spark.jars.ivy=/opt/ivy
       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.8
       /opt/jobs/stream_job.py
@@ -156,7 +159,70 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # ---------- Tahap 3 ----------
+  airflow:
+    build: ./airflow
+    container_name: airflow
+    command: standalone          # webserver/API + scheduler + dag-processor dalam 1 container
+    env_file: .env
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: "UTC"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "admin:admin"
+      PYTHONPATH: /opt/airflow/shared   # agar DAG bisa memakai validation.py yang sama
+    ports:
+      - "8080:8080"   # Airflow UI
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./app/validation.py:/opt/airflow/shared/validation.py:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    restart: unless-stopped
+
+  # ---------- Tahap 4 ----------
+  grafana:
+    image: grafana/grafana:12.4.1
+    container_name: grafana
+    ports:
+      - "3000:3000"   # dashboard
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pid-overview.json
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api:
+    build: ./api
+    container_name: api
+    env_file: .env
+    ports:
+      - "8000:8000"   # REST API, dokumentasi di /docs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
 volumes:
   pgdata:
   miniodata:
   spark-checkpoint:
+  grafanadata:
