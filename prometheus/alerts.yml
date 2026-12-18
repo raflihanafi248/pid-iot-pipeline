@@ -1,0 +1,62 @@
+# Aturan alert pipeline. Status alert terlihat di http://localhost:9090/alerts
+# dan diteruskan ke Telegram oleh service alert-notifier.
+groups:
+  - name: pid-pipeline
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.job }} tidak bisa dihubungi lebih dari 1 menit"
+
+      - alert: NoDataIngested
+        expr: sum(rate(pid_consumer_valid_total[2m])) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tidak ada data sensor valid yang masuk ke PostgreSQL selama 2 menit"
+
+      - alert: SensorOffline
+        expr: time() - pid_sensor_last_seen_timestamp > 60
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sensor {{ $labels.sensor_id }} tidak mengirim data lebih dari 1 menit"
+
+      - alert: HighRejectRate
+        expr: >
+          sum(rate(pid_consumer_rejected_total[5m]))
+          / (sum(rate(pid_consumer_valid_total[5m])) + sum(rate(pid_consumer_rejected_total[5m]))) > 0.20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Lebih dari 20% data sensor ditolak validasi (kualitas data turun)"
+
+      - alert: ConsumerLagHigh
+        expr: pid_consumer_lag > 500
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ada {{ $value }} pesan menumpuk di Kafka, consumer tertinggal"
+
+      - alert: HighEndToEndLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(pid_e2e_latency_seconds_bucket[2m]))) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latensi end-to-end p95 di atas 5 detik"
+
+      - alert: RawArchiveFailing
+        expr: increase(pid_archiver_upload_failures_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Upload data mentah ke MinIO gagal, data ditahan di buffer"

@@ -1,3 +1,4 @@
 fastapi>=0.115,<1
 uvicorn[standard]>=0.30,<1
 psycopg2-binary==2.9.10
+prometheus-client>=0.20,<1

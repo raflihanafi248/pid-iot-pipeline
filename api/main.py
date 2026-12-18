@@ -4,14 +4,16 @@ Dokumentasi interaktif (Swagger): http://localhost:8000/docs
 Semua endpoint data membutuhkan header  X-API-Key: <API_KEY di .env>
 """
 import os
+import time
 from contextlib import contextmanager
 from datetime import date
 from typing import Optional
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from fastapi import Depends, FastAPI, HTTPException, Query, Security
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security
 from fastapi.security import APIKeyHeader
+from prometheus_client import Counter, Histogram, make_asgi_app
 
 API_KEY = os.getenv("API_KEY", "")
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
@@ -22,6 +24,24 @@ app = FastAPI(
                 "ringkasan harian Airflow, cuaca, dan kualitas data.",
     version="1.0.0",
 )
+
+
+# ---------- Metrik Prometheus (/metrics) ----------
+REQUESTS = Counter("pid_api_requests_total", "Jumlah request API", ["path", "status"])
+REQ_LATENCY = Histogram("pid_api_request_seconds", "Waktu respons API", ["path"])
+app.mount("/metrics", make_asgi_app())
+
+
+@app.middleware("http")
+async def metrics_middleware(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    route = request.scope.get("route")
+    path = getattr(route, "path", "other")      # pakai template (/sensors/{sensor_id}/readings)
+    if not request.url.path.startswith("/metrics"):
+        REQUESTS.labels(path, str(response.status_code)).inc()
+        REQ_LATENCY.labels(path).observe(time.perf_counter() - start)
+    return response
 
 
 def require_key(key: Optional[str] = Security(api_key_header)) -> None:

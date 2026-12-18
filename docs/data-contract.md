@@ -121,3 +121,17 @@ Run manual memproses **hari ini**; run terjadwal memproses **kemarin**.
 | FastAPI REST API | Endpoint JSON (lihat README) | Header `X-API-Key` (`.env`) |
 
 Waktu disimpan dalam UTC; Grafana menampilkannya sesuai zona waktu browser (WIB).
+
+## 10. Monitoring & security (tahap 5)
+
+| Komponen | Endpoint metrik | Catatan |
+|---|---|---|
+| generator, bridge, consumer, raw-archiver | `:8001/metrics` (jaringan internal) | prometheus_client |
+| api | `:8000/metrics/` | jumlah & waktu respons request |
+| minio | `:9000/minio/v2/metrics/cluster` | metrik bawaan MinIO |
+
+| User/akun | Dipakai oleh | Hak akses |
+|---|---|---|
+| `POSTGRES_USER` (pipeline) | consumer, Spark, Airflow | baca & tulis |
+| `DB_READONLY_USER` (readonly) | Grafana, REST API | hanya `SELECT` |
+| `MQTT_USERNAME` | generator, bridge | publish/subscribe MQTT |

@@ -15,10 +15,15 @@ from datetime import datetime, timezone
 
 from confluent_kafka import Consumer, KafkaError
 from minio import Minio
+from prometheus_client import Counter, Gauge
 
-from common import env, get_logger
+from common import env, get_logger, start_metrics
 
 log = get_logger("raw-archiver")
+
+ARCHIVED = Counter("pid_archiver_archived_total", "Pesan mentah yang tersimpan di MinIO")
+UPLOAD_FAIL = Counter("pid_archiver_upload_failures_total", "Kegagalan upload ke MinIO")
+BUFFER = Gauge("pid_archiver_buffer_messages", "Pesan yang tertahan di memori menunggu upload")
 
 KAFKA_BOOTSTRAP = env("KAFKA_BOOTSTRAP", "localhost:29092")
 KAFKA_TOPIC = env("KAFKA_TOPIC_RAW", "sensor.raw")
@@ -59,6 +64,7 @@ def upload(client: Minio, lines: list[bytes]) -> str:
 
 
 def main() -> None:
+    start_metrics(log)
     client = connect_minio()
     consumer = Consumer({
         "bootstrap.servers": KAFKA_BOOTSTRAP,
@@ -84,16 +90,19 @@ def main() -> None:
             else:
                 time.sleep(1)
 
+            BUFFER.set(len(buffer))
             due = time.monotonic() - last_flush >= FLUSH_SEC or len(buffer) >= FLUSH_MAX
             if buffer and due:
                 try:
                     key = upload(client, buffer)
                     consumer.commit(asynchronous=False)
                     total += len(buffer)
+                    ARCHIVED.inc(len(buffer))
                     log.info("Tersimpan %d pesan -> s3://%s/%s (total %d)",
                              len(buffer), BUCKET, key, total)
                     buffer.clear()
                 except Exception as e:  # MinIO mati / jaringan putus
+                    UPLOAD_FAIL.inc()
                     log.error("Gagal upload ke MinIO (%s). Data ditahan (%d pesan), coba lagi.",
                               e, len(buffer))
                 last_flush = time.monotonic()

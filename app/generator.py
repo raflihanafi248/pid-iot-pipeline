@@ -12,10 +12,13 @@ import uuid
 from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
+from prometheus_client import Counter
 
-from common import env, get_logger
+from common import env, get_logger, mqtt_auth, start_metrics
 
 log = get_logger("generator")
+
+MSG_SENT = Counter("pid_generator_messages_total", "Pesan yang dikirim generator", ["type"])
 
 MQTT_HOST = env("MQTT_HOST", "localhost")
 MQTT_PORT = int(env("MQTT_PORT", "1883"))
@@ -81,6 +84,7 @@ def corrupt(msg: dict) -> tuple[dict, str]:
 
 def connect() -> mqtt.Client:
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"generator-{uuid.uuid4().hex[:6]}")
+    mqtt_auth(client)
     while True:
         try:
             client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
@@ -93,6 +97,7 @@ def connect() -> mqtt.Client:
 
 
 def main() -> None:
+    start_metrics(log)
     client = connect()
     log.info("Mengirim data %d sensor setiap %.1f detik ke topic '%s'", len(SENSORS), INTERVAL, MQTT_TOPIC)
     last_msg = None
@@ -101,13 +106,17 @@ def main() -> None:
         for sensor in SENSORS:
             msg = normal_reading(sensor)
             r = random.random()
+            kind_label = "normal"
             if r < BAD_RATE / 2:
                 msg, kind = corrupt(msg)
                 log.info("Menyisipkan data rusak (%s) untuk %s", kind, sensor["sensor_id"])
+                kind_label = "corrupt"
             elif r < BAD_RATE and last_msg is not None:
                 msg = last_msg  # kirim ulang pesan yang sama -> duplikat
                 log.info("Menyisipkan pesan duplikat msg_id=%s", msg.get("msg_id"))
+                kind_label = "duplicate"
             client.publish(MQTT_TOPIC, json.dumps(msg), qos=1)
+            MSG_SENT.labels(kind_label).inc()
             last_msg = msg
             sent += 1
         if sent % (len(SENSORS) * 12) == 0:

@@ -12,7 +12,10 @@ Alur:
 Watermark 1 menit: data yang terlambat > 1 menit diabaikan, dan window baru
 "final" (ditulis) setelah watermark melewatinya. Jadi ada jeda ~1-2 menit.
 """
+import json
 import os
+import time
+import urllib.request
 
 import psycopg2
 from psycopg2.extras import execute_values
@@ -31,6 +34,11 @@ LOW_TEMP = float(os.getenv("ALERT_LOW_TEMP", "18"))
 HUM_LOW = float(os.getenv("ALERT_HUMIDITY_LOW", "20"))
 HUM_HIGH = float(os.getenv("ALERT_HUMIDITY_HIGH", "80"))
 LOW_BATTERY = float(os.getenv("ALERT_LOW_BATTERY", "15"))
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+ALERT_COOLDOWN_SEC = int(os.getenv("ALERT_COOLDOWN_SEC", "600"))   # 1 notifikasi per sensor+jenis per 10 menit
+_last_notified: dict = {}
 
 PG = dict(
     host=os.getenv("POSTGRES_HOST", "postgres"),
@@ -97,6 +105,27 @@ def build_alerts(r) -> list[tuple]:
     return alerts
 
 
+def notify_telegram(alerts: list[tuple]) -> None:
+    """Kirim alert suhu ke Telegram, dengan jeda (cooldown) agar tidak spam."""
+    now = time.time()
+    fresh = [a for a in alerts if now - _last_notified.get((a[0], a[2]), 0) > ALERT_COOLDOWN_SEC]
+    if not fresh or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    lines = [f"- {a[0]} {a[2]}: {a[4]}" for a in fresh[:10]]
+    text = "⚠️ [Ruang Server] Alert sensor\n" + "\n".join(lines)
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+        data=json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": text}).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=10)
+        for a in fresh:
+            _last_notified[(a[0], a[2])] = now
+        log(f"Telegram: {len(fresh)} alert dikirim")
+    except Exception as e:  # gagal kirim notifikasi tidak boleh menghentikan streaming
+        log(f"Telegram gagal: {e}")
+
+
 def write_batch(df, batch_id: int) -> None:
     rows = df.collect()          # per batch hanya belasan baris (1 per sensor per menit)
     if not rows:
@@ -114,6 +143,8 @@ def write_batch(df, batch_id: int) -> None:
     log(f"Batch {batch_id}: {len(agg_values)} window ditulis, {len(alert_values)} alert")
     for a in alert_values:
         log(f"  ALERT {a[2]} {a[0]} @ {a[1]}: {a[4]}")
+    if alert_values:
+        notify_telegram(alert_values)
 
 
 def main() -> None:

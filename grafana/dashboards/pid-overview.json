@@ -587,7 +587,8 @@
           "sort": "desc"
         }
       },
-      "description": "Gabungan data stream (sensor) dan batch (cuaca per jam dari Airflow). Pilih rentang waktu 24 jam atau lebih."
+      "description": "Gabungan data stream (sensor) dan batch (cuaca per jam dari Airflow). Panel ini selalu menampilkan 24 jam terakhir.",
+      "timeFrom": "24h"
     },
     {
       "id": 9,
@@ -736,7 +737,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT day AS \"Tanggal\", sensor_id AS \"Sensor\", avg_temp AS \"Rata-rata\", min_temp AS \"Min\",\n  max_temp AS \"Maks\", avg_humidity AS \"Kelembapan\", minutes_over_27 AS \"Menit > 27°C\", n_readings AS \"Jumlah data\"\nFROM sensor_daily_summary ORDER BY day DESC, sensor_id LIMIT 60"
+          "rawSql": "SELECT day::text AS \"Tanggal\", sensor_id AS \"Sensor\", avg_temp AS \"Rata-rata\", min_temp AS \"Min\",\n  max_temp AS \"Maks\", avg_humidity AS \"Kelembapan\", minutes_over_27 AS \"Menit > 27°C\", n_readings AS \"Jumlah data\"\nFROM sensor_daily_summary ORDER BY day DESC, sensor_id LIMIT 60"
         }
       ],
       "fieldConfig": {
@@ -825,7 +826,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT run_date AS \"Tanggal\", total_raw AS \"Mentah\", valid AS \"Bersih\", invalid AS \"Ditolak\",\n  duplicates AS \"Duplikat\", round(valid_ratio * 100, 2) AS \"% valid\", created_at AS \"Dijalankan\"\nFROM batch_quality_report ORDER BY created_at DESC LIMIT 20"
+          "rawSql": "SELECT run_date::text AS \"Tanggal\", total_raw AS \"Mentah\", valid AS \"Bersih\", invalid AS \"Ditolak\",\n  duplicates AS \"Duplikat\", round(valid_ratio * 100, 2) AS \"% valid\", created_at AS \"Dijalankan\"\nFROM batch_quality_report ORDER BY created_at DESC LIMIT 20"
         }
       ],
       "fieldConfig": {

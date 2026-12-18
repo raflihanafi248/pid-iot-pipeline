@@ -1,5 +1,5 @@
 # Datasource PostgreSQL dibuat otomatis saat Grafana menyala.
-# Kredensial dibaca dari environment (.env), tidak ditulis di file ini.
+# Kredensial dibaca dari environment (.env). Grafana memakai user READ-ONLY (security).
 apiVersion: 1
 
 datasources:
@@ -8,7 +8,7 @@ datasources:
     type: grafana-postgresql-datasource
     access: proxy
     url: postgres:5432
-    user: ${POSTGRES_USER}
+    user: ${DB_READONLY_USER}
     isDefault: true
     editable: false
     jsonData:
@@ -17,4 +17,4 @@ datasources:
       postgresVersion: 1600
       timescaledb: false
     secureJsonData:
-      password: ${POSTGRES_PASSWORD}
+      password: ${DB_READONLY_PASSWORD}

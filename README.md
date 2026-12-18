@@ -11,10 +11,10 @@ mendeteksi kondisi berbahaya, dan menyimpan data historis untuk analisis.
 - [x] Tahap 2 — MinIO (raw zone) + Spark Structured Streaming (window 1 menit, alert)
 - [x] Tahap 3 — Batch: Open-Meteo per jam + ETL harian (raw → processed) + Airflow
 - [x] Tahap 4 — Grafana dashboard + FastAPI (REST API dengan API key)
-- [ ] Tahap 5 — Prometheus monitoring, alert Telegram, security
+- [x] Tahap 5 — Prometheus monitoring + aturan alert, notifikasi Telegram, security (login MQTT, user DB read-only, API key, port localhost)
 - [ ] Tahap 6 — Pengujian
 
-## Arsitektur saat ini (Tahap 1–4)
+## Arsitektur saat ini (Tahap 1–5)
 
 ```
 generator.py ──MQTT──> Mosquitto ──> mqtt_to_kafka.py ──> Kafka [sensor.raw]
@@ -60,6 +60,7 @@ PostgreSQL (processed) ──> Grafana dashboard  (http://localhost:3000)  -> pe
 │   ├── mqtt_to_kafka.py   # bridge MQTT → Kafka
 │   ├── kafka_to_postgres.py  # consumer + validasi → PostgreSQL
 │   ├── raw_archiver.py    # Kafka → MinIO (raw zone)
+│   ├── alert_notifier.py  # alert Prometheus → Telegram
 │   ├── validation.py      # aturan data quality
 │   └── common.py
 ├── airflow/
@@ -72,8 +73,12 @@ PostgreSQL (processed) ──> Grafana dashboard  (http://localhost:3000)  -> pe
 │   ├── Dockerfile
 │   └── main.py            # REST API (FastAPI)
 ├── grafana/
-│   ├── provisioning/      # datasource PostgreSQL + loader dashboard (otomatis)
-│   └── dashboards/pid-overview.json
+│   ├── provisioning/      # datasource PostgreSQL & Prometheus + loader dashboard (otomatis)
+│   └── dashboards/        # pid-overview.json (data), pid-health.json (kesehatan pipeline)
+├── prometheus/
+│   ├── prometheus.yml     # target scrape metrik
+│   └── alerts.yml         # aturan alert
+├── mosquitto/start.sh     # membuat password MQTT dari .env
 ├── spark/
 │   ├── Dockerfile         # image Spark 3.5.8 + konektor Kafka
 │   └── stream_job.py      # Spark Structured Streaming
@@ -231,11 +236,85 @@ curl -H "X-API-Key: ganti_api_key_ini" http://localhost:8000/sensors/latest
 curl http://localhost:8000/sensors/latest        # tanpa key -> 401 (bukti kontrol akses)
 ```
 
+## Tahap 5: Monitoring, alert, dan security
+
+### Monitoring (Prometheus + Grafana)
+
+Setiap service Python dan REST API mengekspos metrik di `/metrics`, diambil Prometheus setiap 15 detik.
+
+| Akses | Alamat |
+|---|---|
+| Prometheus — status target | http://localhost:9090/targets (semua harus **UP**) |
+| Prometheus — aturan alert | http://localhost:9090/alerts |
+| Grafana — dashboard **"Kesehatan Pipeline (Prometheus)"** | http://localhost:3000 → Dashboards → PID Tugas Akhir |
+
+Metrik utama:
+
+| Metrik | Arti |
+|---|---|
+| `pid_generator_messages_total{type}` | Pesan dikirim sensor (normal / corrupt / duplicate) |
+| `pid_bridge_forwarded_total` | Pesan yang masuk Kafka |
+| `pid_consumer_valid_total`, `pid_consumer_rejected_total{reason}` | Data valid vs ditolak |
+| `pid_e2e_latency_seconds` | Latensi dari sensor sampai tersimpan di PostgreSQL |
+| `pid_consumer_lag` | Pesan yang menumpuk di Kafka |
+| `pid_archiver_archived_total`, `pid_archiver_upload_failures_total` | Arsip ke MinIO |
+| `pid_sensor_last_seen_timestamp{sensor_id}` | Waktu data terakhir tiap sensor |
+| `process_resident_memory_bytes`, `process_cpu_seconds_total` | Pemakaian memori & CPU tiap service |
+
+Aturan alert (`prometheus/alerts.yml`): `ServiceDown`, `NoDataIngested`, `SensorOffline`, `HighRejectRate`,
+`ConsumerLagHigh`, `HighEndToEndLatency`, `RawArchiveFailing`.
+
+### Notifikasi Telegram (opsional tapi disarankan untuk demo)
+
+Ada tiga sumber notifikasi: alert Prometheus (via `alert-notifier`), alert suhu dari Spark Streaming
+(maks. 1 pesan per sensor per jenis tiap 10 menit), dan task Airflow yang gagal.
+
+1. Di Telegram, chat **@BotFather** → `/newbot` → ikuti langkahnya → salin **token** bot.
+2. Kirim pesan apa saja ke bot baru itu.
+3. Buka `https://api.telegram.org/bot<TOKEN>/getUpdates` di browser, cari `"chat":{"id": ...}` → itu **chat id**.
+4. Isi di `.env`: `TELEGRAM_BOT_TOKEN=...` dan `TELEGRAM_CHAT_ID=...`, lalu `docker compose up -d`.
+
+Tanpa Telegram, semua notifikasi tetap tercatat di log (`docker compose logs alert-notifier`).
+
+### Security
+
+| Mekanisme | Penerapan |
+|---|---|
+| Rahasia tidak di repository | Semua password/token di `.env` (masuk `.gitignore`); repo hanya berisi `.env.example` |
+| Autentikasi MQTT | Broker menolak koneksi tanpa username/password (`allow_anonymous false`) |
+| Least privilege database | Grafana & REST API memakai user `readonly` yang hanya boleh `SELECT` |
+| Kontrol akses REST API | Endpoint data wajib header `X-API-Key` |
+| Login dashboard | Grafana, Airflow, MinIO memakai login; pendaftaran user Grafana ditutup |
+| Isolasi jaringan | Semua port hanya terbuka di `127.0.0.1` (tidak bisa diakses dari jaringan lain); komunikasi antar service lewat jaringan internal Docker |
+
+Pengujian security:
+
+```bash
+# 1. MQTT tanpa login -> ditolak
+docker exec mosquitto mosquitto_sub -t 'serverroom/sensors' -C 1 -W 5
+#    hasil: "Connection error: Connection Refused: not authorised."
+
+# 2. MQTT dengan login -> berhasil menerima 1 pesan
+docker exec mosquitto sh -c 'mosquitto_sub -u "$MQTT_USERNAME" -P "$MQTT_PASSWORD" -t serverroom/sensors -C 1'
+
+# 3. User read-only tidak bisa mengubah data
+docker exec -e PGPASSWORD=ganti_password_readonly postgres \
+  psql -U readonly -d iot_monitoring -c "DELETE FROM sensor_readings;"
+#    hasil: "ERROR: permission denied for table sensor_readings"
+
+# 4. API tanpa key -> 401, dengan key -> 200
+curl -i http://localhost:8000/sensors/latest
+curl -i -H "X-API-Key: ganti_api_key_ini" http://localhost:8000/sensors/latest
+```
+
 ## Skenario kegagalan sederhana (bisa didemokan)
 
 ```bash
-docker compose stop postgres     # consumer error, data tertahan di Kafka
-docker compose start postgres    # consumer reconnect, data yang tertahan masuk semua
+docker compose stop postgres     # consumer error, data tertahan di Kafka (lag naik di dashboard Kesehatan)
+docker compose start postgres    # consumer reconnect, data yang tertahan masuk semua, lag kembali 0
+
+docker compose stop generator    # ~1-2 menit: alert SensorOffline & NoDataIngested aktif -> Telegram
+docker compose start generator   # alert pulih -> notifikasi "PULIH"
 ```
 
 ```bash

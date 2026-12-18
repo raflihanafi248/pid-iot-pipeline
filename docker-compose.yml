@@ -5,7 +5,8 @@
 # Tahap 3: Airflow -> batch per jam (Open-Meteo -> MinIO raw -> weather_hourly)
 #                   -> batch harian (MinIO raw -> validasi -> MinIO processed -> sensor_daily_summary)
 # Tahap 4: Grafana (dashboard) + FastAPI (REST API) membaca PostgreSQL
-# Tahap berikutnya: Prometheus, alert Telegram, security.
+# Tahap 5: Prometheus (metrik + aturan alert) -> alert-notifier -> Telegram
+#          Security: login MQTT, user DB read-only untuk Grafana/API, semua port hanya di localhost
 
 name: pid-iot
 
@@ -13,12 +14,17 @@ services:
   mosquitto:
     image: eclipse-mosquitto:2
     container_name: mosquitto
+    command: ["sh", "/mosquitto/start.sh"]
+    environment:
+      MQTT_USERNAME: ${MQTT_USERNAME}
+      MQTT_PASSWORD: ${MQTT_PASSWORD}
     ports:
-      - "1883:1883"
+      - "127.0.0.1:1883:1883"
     volumes:
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/start.sh:/mosquitto/start.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "mosquitto_sub -t '$$SYS/#' -C 1 -W 3 || exit 1"]
+      test: ["CMD-SHELL", "mosquitto_sub -u \"$$MQTT_USERNAME\" -P \"$$MQTT_PASSWORD\" -t '$$SYS/#' -C 1 -W 3 || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -28,7 +34,7 @@ services:
     image: apache/kafka:3.9.0
     container_name: kafka
     ports:
-      - "29092:29092"   # akses dari laptop (localhost:29092)
+      - "127.0.0.1:29092:29092"   # akses dari laptop (localhost:29092)
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -57,7 +63,7 @@ services:
     image: postgres:16-alpine
     container_name: postgres
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -115,11 +121,12 @@ services:
     user: root
     command: ["server", "/data", "--console-address", ":9001"]
     ports:
-      - "9000:9000"   # API S3
-      - "9001:9001"   # web console (lihat file di browser)
+      - "127.0.0.1:9000:9000"   # API S3
+      - "127.0.0.1:9001:9001"   # web console (lihat file di browser)
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_PROMETHEUS_AUTH_TYPE: public   # metrik MinIO boleh dibaca Prometheus (di jaringan internal)
     volumes:
       - miniodata:/data
     restart: unless-stopped
@@ -148,7 +155,7 @@ services:
       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.8
       /opt/jobs/stream_job.py
     ports:
-      - "4040:4040"   # Spark UI (lihat progres streaming di browser)
+      - "127.0.0.1:4040:4040"   # Spark UI (lihat progres streaming di browser)
     volumes:
       - ./spark/stream_job.py:/opt/jobs/stream_job.py:ro
       - spark-checkpoint:/checkpoints
@@ -171,7 +178,7 @@ services:
       AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "admin:admin"
       PYTHONPATH: /opt/airflow/shared   # agar DAG bisa memakai validation.py yang sama
     ports:
-      - "8080:8080"   # Airflow UI
+      - "127.0.0.1:8080:8080"   # Airflow UI
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./app/validation.py:/opt/airflow/shared/validation.py:ro
@@ -187,33 +194,38 @@ services:
     image: grafana/grafana:12.4.1
     container_name: grafana
     ports:
-      - "3000:3000"   # dashboard
+      - "127.0.0.1:3000:3000"   # dashboard
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pid-overview.json
       POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_READONLY_USER: ${DB_READONLY_USER}
+      DB_READONLY_PASSWORD: ${DB_READONLY_PASSWORD}
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafanadata:/var/lib/grafana
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+      prometheus:
+        condition: service_started
     restart: unless-stopped
 
   api:
     build: ./api
     container_name: api
     env_file: .env
+    environment:                 # API hanya perlu membaca -> pakai user read-only
+      POSTGRES_USER: ${DB_READONLY_USER}
+      POSTGRES_PASSWORD: ${DB_READONLY_PASSWORD}
     ports:
-      - "8000:8000"   # REST API, dokumentasi di /docs
+      - "127.0.0.1:8000:8000"   # REST API, dokumentasi di /docs
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
       interval: 15s
@@ -221,8 +233,55 @@ services:
       retries: 5
     restart: unless-stopped
 
+  # ---------- Tahap 5 ----------
+  db-init:
+    # Membuat/memperbarui user read-only, lalu berhenti (one-shot)
+    image: postgres:16-alpine
+    container_name: db-init
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+      RO_USER: ${DB_READONLY_USER}
+      RO_PASS: ${DB_READONLY_PASSWORD}
+    command: >
+      sh -c 'psql -v ON_ERROR_STOP=1 -v ro_user="$$RO_USER" -v ro_pass="$$RO_PASS"
+      -v db="$$PGDATABASE" -v owner="$$PGUSER" -f /sql/02_readonly.sql'
+    volumes:
+      - ./sql/02_readonly.sql:/sql/02_readonly.sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  prometheus:
+    image: prom/prometheus:v3.13.0
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=3d
+    ports:
+      - "127.0.0.1:9090:9090"   # Prometheus UI (targets & alerts)
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - promdata:/prometheus
+    restart: unless-stopped
+
+  alert-notifier:
+    build: ./app
+    container_name: alert-notifier
+    command: python alert_notifier.py
+    env_file: .env
+    depends_on:
+      prometheus:
+        condition: service_started
+    restart: unless-stopped
+
 volumes:
   pgdata:
   miniodata:
   spark-checkpoint:
   grafanadata:
+  promdata:

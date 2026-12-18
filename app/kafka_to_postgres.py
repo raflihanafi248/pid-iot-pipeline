@@ -9,14 +9,25 @@ Offset Kafka baru di-commit SETELAH data tersimpan, jadi kalau Postgres mati
 data tidak hilang: consumer akan membaca ulang setelah pulih.
 """
 import time
+from datetime import datetime, timezone
 
 import psycopg2
 from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError
+from prometheus_client import Counter, Gauge, Histogram
 
-from common import env, get_logger
+from common import env, get_logger, start_metrics
 from validation import validate
 
 log = get_logger("consumer")
+
+VALID = Counter("pid_consumer_valid_total", "Pesan valid yang tersimpan di PostgreSQL")
+REJECTED = Counter("pid_consumer_rejected_total", "Pesan yang ditolak (quarantine)", ["reason"])
+DB_ERRORS = Counter("pid_consumer_db_errors_total", "Kegagalan menulis ke PostgreSQL")
+LATENCY = Histogram("pid_e2e_latency_seconds",
+                    "Latensi end-to-end: waktu ukur di sensor -> tersimpan di PostgreSQL",
+                    buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 30, 60))
+LAG = Gauge("pid_consumer_lag", "Jumlah pesan di Kafka yang belum diproses consumer")
+LAST_SEEN = Gauge("pid_sensor_last_seen_timestamp", "Waktu (epoch) data valid terakhir per sensor", ["sensor_id"])
 
 KAFKA_BOOTSTRAP = env("KAFKA_BOOTSTRAP", "localhost:29092")
 KAFKA_TOPIC = env("KAFKA_TOPIC_RAW", "sensor.raw")
@@ -54,14 +65,31 @@ def save(conn, raw: bytes, stats: dict) -> None:
             cur.execute(INSERT_READING, clean)
             if cur.rowcount == 1:
                 stats["valid"] += 1
+                VALID.inc()
+                LATENCY.observe(max(0.0, (datetime.now(timezone.utc) - clean["ts"]).total_seconds()))
+                LAST_SEEN.labels(clean["sensor_id"]).set(clean["ts"].timestamp())
                 return
             reason = "duplicate"
         cur.execute(INSERT_QUARANTINE, (raw.decode("utf-8", errors="replace"), reason))
         stats["quarantine"] += 1
+        REJECTED.labels(reason).inc()
         log.info("Data ditolak: %s", reason)
 
 
+def update_lag(consumer) -> None:
+    try:
+        total = 0
+        for tp in consumer.position(consumer.assignment()):
+            _, high = consumer.get_watermark_offsets(tp, timeout=2)
+            if tp.offset >= 0:
+                total += max(0, high - tp.offset)
+        LAG.set(total)
+    except Exception as e:  # metrik tidak boleh menghentikan pipeline
+        log.debug("Gagal menghitung lag: %s", e)
+
+
 def main() -> None:
+    start_metrics(log)
     consumer = Consumer({
         "bootstrap.servers": KAFKA_BOOTSTRAP,
         "group.id": GROUP,
@@ -89,7 +117,9 @@ def main() -> None:
                 consumer.commit(asynchronous=False)   # commit offset setelah data aman di DB
                 log.info("Batch %d pesan | total valid=%d quarantine=%d",
                          len(msgs), stats["valid"], stats["quarantine"])
+                update_lag(consumer)
             except psycopg2.Error as e:
+                DB_ERRORS.inc()
                 log.error("Gagal menulis ke PostgreSQL: %s. Reconnect dan baca ulang batch.", e)
                 try:
                     conn.close()
